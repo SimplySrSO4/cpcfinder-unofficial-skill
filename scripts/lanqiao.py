@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Read the public static search index used by lqbfinder.site."""
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -88,7 +89,7 @@ def group_shards(ids, size):
     return groups
 
 
-def player_leads(get, manifest, query, school, limit):
+def player_leads(get, manifest, query, school, limit, school_scope):
     rows, phonetic = name_rows(get, lqb_text(query), manifest["tokenShards"])
     if not rows:
         return [], 0, []
@@ -103,8 +104,9 @@ def player_leads(get, manifest, query, school, limit):
     groups = group_shards(rows, manifest["personShardSize"])
     people, warnings = shard_rows(get, "选手", "people", groups, MAX_PERSON_SHARDS, 0)
     candidates = [
-        row for key, row in sorted(people.items())
-        if lqb_text(row[3]) == lqb_text(query) or phonetic
+        row for _, row in sorted(people.items())
+        if (lqb_text(row[3]) == lqb_text(query) or phonetic)
+        and (school_scope is None or normalize(schools.get(row[4])) in school_scope)
     ]
     if school:
         school_matches = [
@@ -154,9 +156,10 @@ def player_leads(get, manifest, query, school, limit):
     return leads, len(candidates), warnings
 
 
-def school_leads(get, query, limit):
+def school_leads(get, query, limit, school_scope):
     rows = load(get, "schools/index")
-    candidates = [row for row in rows if lqb_text(query) in lqb_text(row[1])]
+    candidates = [row for row in rows if lqb_text(query) in lqb_text(row[1])
+                  and (school_scope is None or normalize(row[1]) in school_scope)]
     candidates.sort(key=lambda row: lqb_text(row[1]) != lqb_text(query))
     keys = ("nationalFirst", "nationalSecond", "nationalThird", "provincialFirst", "provincialSecond", "provincialThird")
     leads = [
@@ -170,7 +173,7 @@ def school_leads(get, query, limit):
     return leads, len(candidates), []
 
 
-def lanqiao_lookup(get, mode, query, school, limit):
+def lanqiao_lookup(get, mode, query, school, limit, school_scope=None):
     params = {"mode": "person" if mode == "player" else "school", "q": query}
     if mode == "player":
         params["editions"] = "all"
@@ -183,9 +186,9 @@ def lanqiao_lookup(get, mode, query, school, limit):
             raise SourceError("蓝桥杯 Finder 的静态索引格式有变化")
         result["data_generated_at"] = manifest.get("generatedAt")
         if mode == "player":
-            leads, count, warnings = player_leads(get, manifest, query, school, limit)
+            leads, count, warnings = player_leads(get, manifest, query, school, limit, school_scope)
         else:
-            leads, count, warnings = school_leads(get, query, limit)
+            leads, count, warnings = school_leads(get, query, limit, school_scope)
     except SourceError as err:
         result.update(status="unavailable", error=str(err))
     except (KeyError, TypeError, AttributeError, IndexError, ValueError, ArithmeticError):

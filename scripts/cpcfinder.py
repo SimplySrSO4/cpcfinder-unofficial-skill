@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Query public XCPC results and look for auxiliary Lanqiao Cup leads."""
 import argparse
 from collections import Counter
@@ -10,6 +11,7 @@ from uuid import UUID
 
 from finder_http import PublicData, SourceError, normalize
 from lanqiao import lanqiao_lookup
+from moe import LEVELS, city_query, resolve_scope
 
 BASE = "https://cpcfinder.com"
 ROUTES = {"player": "student", "school": "school", "contest": "contest"}
@@ -133,6 +135,10 @@ def same(value, clue):
     return bool(clue) and normalize(value) == normalize(clue)
 
 
+def in_city(school, school_names):
+    return school_names is None or normalize(school) in school_names
+
+
 def matches_event(row, args):
     return (
         (not args.year or str(row.get("date", "")).startswith(f"{args.year}-"))
@@ -213,11 +219,15 @@ def check_players(get, args, exact, result):
     return confirmed, "有档案的参赛线索未能核对" if incomplete else None
 
 
-def resolve(get, args, kind):
+def resolve(get, args, kind, school_names=None):
     if args.id is not None:
         return args.id, {"source": source_url(kind, args.id), "basis": "supplied_id"}
 
     rows, result = search(get, kind, args.query, args.year)
+    if school_names is not None and kind in ("student", "school"):
+        field = {"student": "schoolName", "school": "name"}[kind]
+        rows = [row for row in rows if in_city(row.get(field), school_names)]
+        result["in_scope_search_count"] = len(rows)
     exact = [row for row in rows if same(row.get("name"), args.query)]
     candidates = []
 
@@ -277,9 +287,9 @@ def award_view(row):
     return entry
 
 
-def lookup_cpc(get, args):
+def lookup_cpc(get, args, school_names=None):
     kind = ROUTES[args.mode]
-    identifier, result = resolve(get, args, kind)
+    identifier, result = resolve(get, args, kind, school_names)
     if identifier is None:
         return result
 
@@ -295,6 +305,12 @@ def lookup_cpc(get, args):
         result.update(status="not_found" if err.status == 404 and args.id else "unavailable", error=str(err))
         return result
 
+    if kind in ("student", "school"):
+        school = profile.get({"student": "schoolName", "school": "name"}[kind])
+        if not in_city(school, school_names):
+            result.update(status="not_found", reason="档案所列学校未匹配到本次教育部名录范围")
+            return result
+
     result.update(status="confirmed", id=identifier, profile=fields(profile, PROFILE_FIELDS[kind]))
     try:
         records = cpc_data(get, path + "/awards", list)
@@ -302,7 +318,10 @@ def lookup_cpc(get, args):
         result["records_error"] = str(err)
         return result
 
-    filtered = [row for row in records if record_fits(row, args, kind)]
+    filtered = [
+        row for row in records if record_fits(row, args, kind)
+        and (kind != "contest" or in_city(row.get("schoolName"), school_names))
+    ]
     if kind != "contest":
         filtered.sort(key=lambda row: str(row.get("date") or ""), reverse=True)
     result.update(
@@ -338,6 +357,8 @@ def parse_args():
         command = commands.add_parser(mode)
         command.add_argument("query", nargs="?", type=query_text, help="选手姓名、学校名称或比赛关键词")
         command.add_argument("--id", help="CPC Finder ID 或公开页面链接")
+        command.add_argument("--city", type=query_text, help="按教育部名录中的城市限定学校范围")
+        command.add_argument("--level", choices=LEVELS, help="城市范围的办学层次，默认本科")
         command.add_argument("--limit", type=bounded(1, 500), default=20)
         command.add_argument("--offset", type=bounded(0, 100000), default=0, help="已定位记录的分页偏移")
         command.add_argument("--medal", choices=("GOLD", "SILVER", "BRONZE", "NONE"))
@@ -352,8 +373,19 @@ def parse_args():
             command.add_argument("--team", type=query_text, help="队伍全名")
         command.add_argument("--year", type=bounded(1900, 2199), help="公历年份")
     args = parser.parse_args()
-    if (args.query is None) == (args.id is None):
-        parser.error("请提供查询词或 --id 之一")
+    if args.mode == "school" and args.query and not args.city and args.id is None:
+        scope = city_query(args.query)
+        if scope:
+            args.city, level = scope
+            args.level = args.level or level
+            args.query = None
+    city_list = args.mode == "school" and args.city and args.query is None and args.id is None
+    if not city_list and (args.query is None) == (args.id is None):
+        parser.error("请提供查询词或 --id 之一。查询城市院校时可以只提供 --city")
+    if args.level and not args.city:
+        parser.error("--level 需要与城市范围一起使用")
+    if city_list and any((args.year, args.medal, args.entry)):
+        parser.error("城市名录查询按当前官方名单筛选。按赛绩筛选时请另指定学校或比赛")
     if args.id is not None:
         if args.mode == "contest" and args.year is not None:
             parser.error("按比赛 ID 查询时无需再指定 --year")
@@ -366,16 +398,37 @@ def parse_args():
     return args
 
 
+def run_lookup(data, args):
+    result = {}
+    school_names = None
+    if args.city:
+        scope = resolve_scope(data.read, args.city, args.level or "本科")
+        result["school_scope"] = scope
+        if scope["status"] != "resolved" or (args.query is None and args.id is None):
+            return result
+        school_names = {normalize(row["name"]) for row in scope["institutions"]}
+        if args.school and not in_city(args.school, school_names):
+            result["cpcfinder"] = {
+                "status": "not_found",
+                "reason": "指定学校未匹配到本次教育部名录范围，请核对学校全称、城市和办学层次。",
+            }
+            return result
+
+    cpc = lookup_cpc(data.get, args, school_names)
+    result["cpcfinder"] = cpc
+    if args.query and args.mode in ("player", "school") and cpc["status"] != "confirmed":
+        result["lanqiao"] = lanqiao_lookup(data.get, args.mode, args.query, args.school, args.limit, school_names)
+    return result
+
+
 def main():
     args = parse_args()
     data = PublicData(args.timeout, args.cache_dir)
-    cpc = lookup_cpc(data.get, args)
-    result = {"cpcfinder": cpc}
-    if args.query and args.mode in ("player", "school") and cpc["status"] != "confirmed":
-        result["lanqiao"] = lanqiao_lookup(data.get, args.mode, args.query, args.school, args.limit)
+    result = run_lookup(data, args)
     data.finalize(args, result)
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    return 2 if cpc["status"] == "unavailable" else 0
+    return 2 if any(result.get(key, {}).get("status") == "unavailable"
+                    for key in ("school_scope", "cpcfinder")) else 0
 
 
 if __name__ == "__main__":

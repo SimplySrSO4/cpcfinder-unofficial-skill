@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Public JSON transport and optional last-successful-query snapshots."""
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -27,16 +28,20 @@ class PublicData:
         self.cache_dir = Path(cache_dir).expanduser() if cache_dir else None
         self.responses = {}
 
+    def read(self, url, accept):
+        try:
+            request = Request(url, headers={"Accept": accept, "User-Agent": "cpcfinder-unofficial-skill/1.0"})
+            with urlopen(request, timeout=self.timeout) as response:
+                return response.read()
+        except HTTPError as err:
+            raise SourceError(f"HTTP {err.code}", err.code) from None
+        except (URLError, OSError) as err:
+            raise SourceError(f"网络请求失败（{getattr(err, 'reason', err)}）") from None
+
     def get(self, url):
         if url not in self.responses:
             try:
-                request = Request(url, headers={"Accept": "application/json", "User-Agent": "cpcfinder-unofficial-skill/1.0"})
-                with urlopen(request, timeout=self.timeout) as response:
-                    self.responses[url] = json.load(response)
-            except HTTPError as err:
-                raise SourceError(f"HTTP {err.code}", err.code) from None
-            except (URLError, OSError) as err:
-                raise SourceError(f"网络请求失败（{getattr(err, 'reason', err)}）") from None
+                self.responses[url] = json.loads(self.read(url, "application/json"))
             except (UnicodeError, ValueError):
                 raise SourceError("来源未返回有效 JSON") from None
         return self.responses[url]
@@ -45,14 +50,16 @@ class PublicData:
         result["checked_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         if not self.cache_dir:
             return
-        query = {k: v for k, v in vars(args).items() if k not in ("timeout", "cache_dir")}
+        query = {k: v for k, v in vars(args).items() if k not in ("timeout", "cache_dir")
+                 and (k not in ("city", "level") or v is not None)}
         key = sha256(json.dumps(query, sort_keys=True).encode()).hexdigest()
         path = self.cache_dir / (key + ".json")
-        cpc = result["cpcfinder"]
-        lanqiao = result.get("lanqiao", {})
+        cpc = result.get("cpcfinder", {})
         if (
-            cpc["status"] in {"unavailable", "incomplete"} or "records_error" in cpc
-            or lanqiao.get("status") in {"unavailable", "incomplete"}
+            "records_error" in cpc or any(
+                result.get(source, {}).get("status") in {"unavailable", "incomplete"}
+                for source in ("school_scope", "cpcfinder", "lanqiao")
+            )
         ):
             try:
                 result["previous_snapshot"] = json.loads(path.read_text(encoding="utf-8"))
